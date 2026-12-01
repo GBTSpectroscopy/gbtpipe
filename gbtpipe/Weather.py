@@ -45,6 +45,10 @@ class Weather:
         self.time_range = None
         self.db_time_range = None
         self.log = None
+        # Per-request cache: 'Opacity' and 'Tatm' use different coefficient
+        # files and produce different quantities, so each keeps its own
+        # coefficients, time/frequency windows and last computed value.
+        self._request_state = {}
         try:
             self.database = Path(os.environ['GBTWEATHER'])
         except KeyError:
@@ -154,7 +158,17 @@ class Weather:
             return False
         return coeffs
 
-    def retrieve_zenith_opacity(self, integration_mjd_timestamp, freq_hz, 
+    def _state_for(self, request):
+        """Return the cache dict for one request type, creating it if needed."""
+        return self._request_state.setdefault(request, {
+            'value': None,
+            'coeffs': None,
+            'db_time_range': None,
+            'time_range': None,
+            'frequency_range': None,
+        })
+
+    def retrieve_zenith_opacity(self, integration_mjd_timestamp, freq_hz,
                                 forcecalc=False, request='Opacity', log=None):
 
         self.log = log
@@ -165,21 +179,25 @@ class Weather:
         if freq_ghz < 2:
             return self.L_BAND_ZENITH_TAU
 
+        state = self._state_for(request)
+
         # if the frequency is in the same range and
         # the time is within the same record (1 hr window) of the last
-        # recorded opacity coefficients, then just reuse the last
-        # zenith opacity value requested
+        # coefficients used for THIS request type, then just reuse the
+        # last value computed for this request type
         if (not forcecalc and
-            ((self.frequency_range and
-              (self.frequency_range[0] <= freq_ghz <=
-               self.frequency_range[1])) and
-             (self.time_range and
-              (self.time_range[0] <= integration_mjd_timestamp <= 
-               self.time_range[1])))):
+            state['value'] is not None and
+            ((state['frequency_range'] and
+              (state['frequency_range'][0] <= freq_ghz <=
+               state['frequency_range'][1])) and
+             (state['time_range'] and
+              (state['time_range'][0] <= integration_mjd_timestamp <
+               state['time_range'][1])))):
 
-            return self.zenith_opacity
+            return state['value']
         self.last_integration_mjd_timestamp = integration_mjd_timestamp
         self.last_requested_freq_ghz = freq_ghz
+        db_time_range = state['db_time_range']
         # if we don't have a db time range OR
         # we do have a time range AND
         #   the range is 'LATEST' AND
@@ -189,45 +207,42 @@ class Weather:
         # THEN
         # get another set of coefficients from a different file
         if (forcecalc or
-            ((not self.db_time_range) or
-             (self.db_time_range == 'LATEST' and
-              not (self.time_range[0] <= integration_mjd_timestamp < self.time_range[1])) or
-             ((type(self.db_time_range) is list) and
-              not (self.db_time_range[0] <= integration_mjd_timestamp < self.db_time_range[1])))):
+            ((not db_time_range) or
+             (db_time_range == 'LATEST' and
+              not (state['time_range'] and
+                   state['time_range'][0] <= integration_mjd_timestamp < state['time_range'][1])) or
+             (isinstance(db_time_range, tuple) and
+              not (db_time_range[0] <= integration_mjd_timestamp < db_time_range[1])))):
             log.doMessage('DBG', '-----------------------------------------------------')
-            log.doMessage('DBG', 'Time or Frequency out of range. Determine new opacity')
+            log.doMessage('DBG', 'Time or Frequency out of range. Determine new', request)
             log.doMessage('DBG', '-----------------------------------------------------')
-            log.doMessage('DBG', 'opacity', self.zenith_opacity)
-            log.doMessage('DBG', 'timestamp', integration_mjd_timestamp, 'prev.', self.last_integration_mjd_timestamp)
-            log.doMessage('DBG', 'freq', freq_ghz, 'prev.', self.last_requested_freq_ghz)
-            log.doMessage('DBG', 'freq range', self.frequency_range)
-            if bool(self.frequency_range):
-                log.doMessage('DBG', '   freq in range == ', bool(self.frequency_range[0] <= freq_ghz <= self.frequency_range[1]))
-            log.doMessage('DBG', 'time range', self.time_range)
-            if bool(self.time_range):
-                log.doMessage('DBG', '   time in range ==', bool(self.time_range and (self.time_range[0] <= integration_mjd_timestamp <= self.time_range[1])))
-            log.doMessage('DBG', 'DB time range', self.db_time_range)
-            if bool(type(self.db_time_range) is list):
-                log.doMessage('DBG', '   time in DB range ==', bool(self.db_time_range and (self.db_time_range[0] <= integration_mjd_timestamp <= self.db_time_range[1])))
-            
-            self.opacity_coeffs, self.db_time_range = self._opacity_database(integration_mjd_timestamp, request=request)
-            if (not self.opacity_coeffs) or (not self.db_time_range):
+            log.doMessage('DBG', request, state['value'])
+            log.doMessage('DBG', 'timestamp', integration_mjd_timestamp)
+            log.doMessage('DBG', 'freq', freq_ghz)
+            log.doMessage('DBG', 'freq range', state['frequency_range'])
+            log.doMessage('DBG', 'time range', state['time_range'])
+            log.doMessage('DBG', 'DB time range', db_time_range)
+
+            coeffs, db_time_range = self._opacity_database(integration_mjd_timestamp, request=request)
+            if (not coeffs) or (not db_time_range):
                 return False
+            state['coeffs'] = coeffs
+            state['db_time_range'] = db_time_range
+            log.doMessage('DBG', 'DB time range:', db_time_range)
 
-            log.doMessage('DBG', 'DB time range:', self.db_time_range)
-        for coeffs_line in self.opacity_coeffs:
-            if (2 <= freq_ghz <= 22):
-                self.frequency_range = (2, 22)
-                coefficients_index = 1
+        if (2 <= freq_ghz <= 22):
+            frequency_range = (2, 22)
+            coefficients_index = 1
+        elif (22 < freq_ghz <= 50):
+            frequency_range = (22, 50)
+            coefficients_index = 2
+        elif (50 < freq_ghz <= 116):
+            frequency_range = (50, 116)
+            coefficients_index = 3
+        else:
+            raise ValueError('No weather coefficients for {0} GHz'.format(freq_ghz))
 
-            elif (22 < freq_ghz <= 50):
-                self.frequency_range = (22, 50)
-                coefficients_index = 2
-
-            elif (50 < freq_ghz <= 116):
-                self.frequency_range = (50, 116)
-                coefficients_index = 3
-
+        for coeffs_line in state['coeffs']:
             if integration_mjd_timestamp >= coeffs_line[0]:
                 prev_time = coeffs_line[0]
                 prev_coeffs = coeffs_line[coefficients_index]
@@ -237,8 +252,8 @@ class Weather:
                 next_coeffs = coeffs_line[coefficients_index]
                 break
 
-        self.time_range = (prev_time, next_time)
-        log.doMessage('DBG', 'Coefficient entry time range:', self.time_range)
+        time_range = (prev_time, next_time)
+        log.doMessage('DBG', 'Coefficient entry time range:', time_range)
 
         time_corrected_coeffs = []
         for coeff in zip(prev_coeffs, next_coeffs):
@@ -246,18 +261,29 @@ class Weather:
                                                      prev_time, next_time,
                                                      integration_mjd_timestamp)
             time_corrected_coeffs.append(new_coeff)
+
         if 'Opacity' in request:
-            self.zenith_opacity = self.cal.zenith_opacity(
-                time_corrected_coeffs, freq_ghz)
-            log.doMessage('DBG', 'Zenith opacity:', self.zenith_opacity)
-            return(self.zenith_opacity)
-        
-        if 'Tatm' in request:
-            self.Tatm = self.cal.Tatm_from_coeffs(time_corrected_coeffs,
-                                                  freq_ghz)
-            log.doMessage('DBG', 'Atmosphere Temperature:', self.Tatm)
-            return self.Tatm
-    def retrieve_Tatm(self, integration_mjd_timestamp, freq_hz, 
+            value = self.cal.zenith_opacity(time_corrected_coeffs, freq_ghz)
+            self.zenith_opacity = value
+            log.doMessage('DBG', 'Zenith opacity:', value)
+        elif 'Tatm' in request:
+            value = self.cal.Tatm_from_coeffs(time_corrected_coeffs, freq_ghz)
+            self.Tatm = value
+            log.doMessage('DBG', 'Atmosphere Temperature:', value)
+        else:
+            raise ValueError("request must be 'Opacity' or 'Tatm', got {0!r}".format(request))
+
+        state['value'] = value
+        state['frequency_range'] = frequency_range
+        state['time_range'] = time_range
+        # legacy public attributes reflect the most recent computation
+        self.opacity_coeffs = state['coeffs']
+        self.db_time_range = state['db_time_range']
+        self.frequency_range = frequency_range
+        self.time_range = time_range
+        return value
+
+    def retrieve_Tatm(self, integration_mjd_timestamp, freq_hz,
                       forcecalc=False, log=None):
         Tatm = self.retrieve_zenith_opacity(integration_mjd_timestamp, freq_hz,
                                             forcecalc=forcecalc, log=log,
